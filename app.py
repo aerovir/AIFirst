@@ -51,6 +51,7 @@ STATE_FILE = DATA_DIR / "state.json"
 LOG_FILE = DATA_DIR / "stocks.log"
 INVALID_LOG_FILE = DATA_DIR / "stocks-invalid.log"
 UNMATCHED_LOG_FILE = DATA_DIR / "stocks-unmatched.log"
+CONFLICT_LOG_FILE = DATA_DIR / "stocks-conflicts.log"
 FILE_EVENTS_FILE = DATA_DIR / "file-sync-events.jsonl"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 TOKEN = ENV.get("WB_TOKEN", "").strip()
@@ -157,6 +158,10 @@ unmatched_log = logging.getLogger("unmatched-stocks")
 unmatched_log.setLevel(logging.WARNING)
 unmatched_log.propagate = False
 unmatched_log.addHandler(logging.FileHandler(UNMATCHED_LOG_FILE, encoding="utf-8"))
+conflict_log = logging.getLogger("conflicting-stocks")
+conflict_log.setLevel(logging.WARNING)
+conflict_log.propagate = False
+conflict_log.addHandler(logging.FileHandler(CONFLICT_LOG_FILE, encoding="utf-8"))
 
 lock = threading.RLock()
 event_lock = threading.Lock()
@@ -180,9 +185,11 @@ status: dict = {
     "products_verified": 0,
     "products_failed": 0,
     "products_skipped_unmatched": 0,
+    "products_skipped_conflicts": 0,
     "rows_skipped": 0,
     "invalid_rows": [],
     "unmatched_items": [],
+    "conflict_items": [],
     "failed_items": [],
     "last_error": None,
     "last_warning": None,
@@ -300,6 +307,12 @@ def record_unmatched_items(items: list[dict[str, str]]) -> None:
     trace_id = getattr(request_context, "id", "-")
     for item in items:
         unmatched_log.warning("trace=%s barcode=%s reason=%s", trace_id, item["barcode"], item["reason"])
+
+
+def record_conflict_items(items: list[dict]) -> None:
+    trace_id = getattr(request_context, "id", "-")
+    for item in items:
+        conflict_log.warning("trace=%s chrtId=%s barcodes=%s amounts=%s reason=%s", trace_id, item["chrtId"], item["barcodes"], item["amounts"], item["reason"])
 
 
 def record_file_event(event: str, pass_info: dict, **fields) -> None:
@@ -441,16 +454,29 @@ def load_barcode_map() -> dict[str, int]:
     return mapping
 
 
-def batches(rows: list[dict], id_map: dict[str, int]) -> tuple[list[list[dict]], list[dict]]:
+def batches(rows: list[dict], id_map: dict[str, int]) -> tuple[list[list[dict]], list[dict], list[dict]]:
     errors = []
-    stocks = []
+    by_chrt: dict[int, list[dict]] = {}
     for row in rows:
         chrt = id_map.get(str(row["barcode"]))
         if chrt is None:
             errors.append({"barcode": row["barcode"], "reason": "Баркод отсутствует в карточках WB"})
         else:
-            stocks.append({"chrtId": chrt, "amount": int(row["amount"])})
-    return [stocks[i:i + MAX_BATCH] for i in range(0, len(stocks), MAX_BATCH)], errors
+            by_chrt.setdefault(chrt, []).append(row)
+    stocks = []
+    conflicts = []
+    for chrt, mapped_rows in by_chrt.items():
+        amounts = {int(row["amount"]) for row in mapped_rows}
+        if len(amounts) > 1:
+            conflicts.append({
+                "chrtId": chrt,
+                "barcodes": [str(row["barcode"]) for row in mapped_rows],
+                "amounts": sorted(amounts),
+                "reason": "Разные остатки у баркодов, сопоставленных одному chrtId",
+            })
+            continue
+        stocks.append({"chrtId": chrt, "amount": amounts.pop()})
+    return [stocks[i:i + MAX_BATCH] for i in range(0, len(stocks), MAX_BATCH)], errors, conflicts
 
 
 def _rate_limited_stock_request(method: str, body: dict, label: str, request_meta: dict | None) -> tuple[int, str]:
@@ -532,7 +558,9 @@ def send_full_pass(rows: list[dict], pass_info: dict) -> None:
         status["products_verified"] = 0
         status["products_failed"] = 0
         status["products_skipped_unmatched"] = 0
+        status["products_skipped_conflicts"] = 0
         status["unmatched_items"] = []
+        status["conflict_items"] = []
         status["failed_items"] = []
         status["last_error"] = None
         status["last_warning"] = None
@@ -544,23 +572,32 @@ def send_full_pass(rows: list[dict], pass_info: dict) -> None:
         log.info("trace=%s stage=stock_pass.start source=%s products=%d warehouse_name=%s", getattr(request_context, "id", "-"), status.get("last_source"), len(rows), WAREHOUSE_NAME)
         if not BARCODE_MAP:
             BARCODE_MAP = load_barcode_map()
-        grouped, missing = batches(rows, BARCODE_MAP)
+        grouped, missing, conflicts = batches(rows, BARCODE_MAP)
         if missing:
             BARCODE_MAP = load_barcode_map()
-            grouped, missing = batches(rows, BARCODE_MAP)
+            grouped, missing, conflicts = batches(rows, BARCODE_MAP)
         _save_state(rows, status.get("last_source_mtime"))
         record_unmatched_items(missing)
+        record_conflict_items(conflicts)
         with lock:
             status["products_skipped_unmatched"] = len(missing)
+            status["products_skipped_conflicts"] = len(conflicts)
             status["unmatched_items"] = missing[:500]
-            status["last_warning"] = f"Пропущено баркодов без карточек WB: {len(missing)}" if missing else None
+            status["conflict_items"] = conflicts[:500]
+            warnings = []
+            if missing:
+                warnings.append(f"Пропущено баркодов без карточек WB: {len(missing)}")
+            if conflicts:
+                warnings.append(f"Пропущено конфликтов остатков для размеров WB: {len(conflicts)}")
+            status["last_warning"] = "; ".join(warnings) or None
             status["products_failed"] = 0
             status["failed_items"] = []
         mapped_count = sum(len(batch) for batch in grouped)
         pass_info["products_mapped"] = mapped_count
         pass_info["skipped_unmatched"] = len(missing)
+        pass_info["skipped_conflicts"] = len(conflicts)
         pass_info["skipped_invalid"] = pass_info.get("invalid_rows", 0)
-        record_file_event("FILE_PASS_MAPPED", pass_info, batches=len(grouped))
+        record_file_event("FILE_PASS_MAPPED", pass_info, batches=len(grouped), skipped_conflicts=conflicts)
         if not grouped:
             error = "Нет сопоставленных баркодов; остатки не отправлялись"
             with lock:
@@ -632,7 +669,8 @@ def send_full_pass(rows: list[dict], pass_info: dict) -> None:
                     record_file_event(
                         "FILE_SYNC_SUCCESS", pass_info, attempt=attempt, batches=len(grouped),
                         products_sent=mapped_count, products_verified=mapped_count,
-                        skipped_unmatched=len(missing), skipped_invalid=pass_info.get("invalid_rows", 0),
+                        skipped_unmatched=len(missing), skipped_conflicts=len(conflicts),
+                        skipped_invalid=pass_info.get("invalid_rows", 0),
                     )
                     break
                 batch_errors = verification_errors
@@ -947,7 +985,7 @@ async function load(){
  const stateLabel={sending:'Отправка',verifying:'Сверка с WB',retrying:'Повтор всего файла',success:'Успешно подтверждён',failed:'Ошибка',rejected:'Отклонён',stopped:'Остановлен',idle:'Ожидание'}[s.last_pass_state]||s.last_pass_state||'Ожидание';
  const identity=s.last_pass_id?`<p><b>ID прохода:</b> <code>${s.last_pass_id}</code><br><b>SHA-256 файла:</b> <code>${s.last_file_sha256||'нет'}</code><br><b>Размер:</b> ${s.last_file_bytes??'неизвестен'} байт</p>`:'<p>Загрузок ещё не было.</p>';
  const success=s.last_pass_state==='success'?`<div class=success>✓ Остатки этой загрузки подтверждены чтением из WB<br>Проход <code>${s.last_pass_id}</code> · проверено ${s.products_verified} позиций · ${s.last_verified_at||''}</div>`:'';
- document.getElementById('app').innerHTML=`${success}<div class=grid>${[['Проверка',checkValue],['Режим',s.sync_enabled?'Автосинхронизация включена':'Ожидание запуска'],['Состояние прохода',stateLabel],['Источник',s.last_source||'—'],['Последний проход',s.last_pass_at||'—'],['Последний успех',s.last_success_at||'—'],['Отправлено WB',s.products_updated],['Подтверждено чтением',s.products_verified],['Сбоев отправки',s.products_failed],['Баркодов не найдены и пропущены',s.products_skipped_unmatched],['Строк ошибок учёта',s.rows_skipped],['Попытка',s.attempt]].map(x=>`<div class=card><span class=muted>${x[0]}</span><div class=value>${x[1]}</div></div>`).join('')}</div><h2>Идентификатор последней загрузки</h2>${identity}<h2>Ошибки проверки и отправки</h2><pre>${JSON.stringify({checkError:s.check_error,checkWarning:s.check_warning,lastWarning:s.last_warning,error:s.last_error,items:s.failed_items},null,2)}</pre><h2>Баркоды, пропущенные как не найденные в WB</h2><pre>${JSON.stringify(s.unmatched_items,null,2)}</pre><h2>Строки CSV, пропущенные как ошибки учёта</h2><pre>${JSON.stringify(s.invalid_rows,null,2)}</pre>`
+ document.getElementById('app').innerHTML=`${success}<div class=grid>${[['Проверка',checkValue],['Режим',s.sync_enabled?'Автосинхронизация включена':'Ожидание запуска'],['Состояние прохода',stateLabel],['Источник',s.last_source||'—'],['Последний проход',s.last_pass_at||'—'],['Последний успех',s.last_success_at||'—'],['Отправлено WB',s.products_updated],['Подтверждено чтением',s.products_verified],['Сбоев отправки',s.products_failed],['Баркодов не найдены и пропущены',s.products_skipped_unmatched],['Конфликтных размеров пропущено',s.products_skipped_conflicts],['Строк ошибок учёта',s.rows_skipped],['Попытка',s.attempt]].map(x=>`<div class=card><span class=muted>${x[0]}</span><div class=value>${x[1]}</div></div>`).join('')}</div><h2>Идентификатор последней загрузки</h2>${identity}<h2>Ошибки проверки и отправки</h2><pre>${JSON.stringify({checkError:s.check_error,checkWarning:s.check_warning,lastWarning:s.last_warning,error:s.last_error,items:s.failed_items},null,2)}</pre><h2>Конфликтные размеры WB, пропущенные до отправки</h2><pre>${JSON.stringify(s.conflict_items,null,2)}</pre><h2>Баркоды, пропущенные как не найденные в WB</h2><pre>${JSON.stringify(s.unmatched_items,null,2)}</pre><h2>Строки CSV, пропущенные как ошибки учёта</h2><pre>${JSON.stringify(s.invalid_rows,null,2)}</pre>`
 }
 load();setInterval(load,2000);
 </script></html>"""
@@ -1072,17 +1110,20 @@ class Handler(BaseHTTPRequestHandler):
                 WAREHOUSE_ID = str(matches[0]["id"]) if len(matches) == 1 else ""
                 WAREHOUSE_TOKEN = data["token"] if WAREHOUSE_ID else ""
                 missing = []
+                conflicts = []
                 groups = []
                 if WAREHOUSE_ID and rows:
                     stage = "barcode_mapping"
                     _set_check_stage("barcode_mapping")
                     BARCODE_MAP = load_barcode_map()
-                    groups, missing = batches(rows, BARCODE_MAP)
+                    groups, missing, conflicts = batches(rows, BARCODE_MAP)
                 with lock:
                     status["rows_skipped"] = len(invalid)
                     status["invalid_rows"] = invalid[:500]
                     status["products_skipped_unmatched"] = len(missing)
                     status["unmatched_items"] = missing[:500]
+                    status["products_skipped_conflicts"] = len(conflicts)
+                    status["conflict_items"] = conflicts[:500]
                 if len(matches) != 1:
                     reason = "не найден" if not matches else "найден несколько раз"
                     finish_check("failed", f"Склад «{WAREHOUSE_NAME}» {reason}")
@@ -1093,12 +1134,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, {"message": "В CSV нет корректных строк для отправки.", "ready": False})
                     return
                 record_unmatched_items(missing)
+                record_conflict_items(conflicts)
                 if not groups:
-                    finish_check("failed", f"Не найдено ни одного сопоставленного баркода; пропущено: {len(missing)}")
-                    self._json(200, {"message": f"Нет сопоставленных баркодов для отправки; пропущено: {len(missing)}.", "ready": False})
+                    reason = f"Нет однозначных остатков для отправки; не сопоставлено {len(missing)}, конфликтных размеров {len(conflicts)}"
+                    finish_check("failed", reason)
+                    self._json(200, {"message": reason, "ready": False})
                     return
+                warnings = []
                 if missing:
-                    warning = f"{len(missing)} баркодов не найдены в карточках WB и будут пропущены"
+                    warnings.append(f"{len(missing)} баркодов не найдены в карточках WB и будут пропущены")
+                if conflicts:
+                    warnings.append(f"{len(conflicts)} конфликтных размеров будут пропущены")
+                if warnings:
+                    warning = "; ".join(warnings)
                     with lock:
                         status["check_warning"] = warning
                         status["last_warning"] = warning
@@ -1108,9 +1156,9 @@ class Handler(BaseHTTPRequestHandler):
                         status["last_warning"] = None
                 _save_state(known_rows, status.get("last_source_mtime"))
                 finish_check("ready")
-                matched_count = len(rows) - len(missing)
-                message = f"CSV проверен: {matched_count} баркодов сопоставлено и будет отправлено; {len(missing)} не найдены и будут пропущены; {len(invalid)} строк с ошибками учёта пропущено. Склад «{WAREHOUSE_NAME}» найден."
-                self._json(200, {"message": message, "ready": True, "skipped_unmatched": len(missing)})
+                matched_count = sum(len(batch) for batch in groups)
+                message = f"CSV проверен: {matched_count} уникальных размеров будут отправлены; {len(missing)} баркодов не найдены, {len(conflicts)} конфликтных размеров и {len(invalid)} строк ошибок учёта будут пропущены. Склад «{WAREHOUSE_NAME}» найден."
+                self._json(200, {"message": message, "ready": True, "skipped_unmatched": len(missing), "skipped_conflicts": len(conflicts)})
                 return
             if data["token"] != WAREHOUSE_TOKEN or not WAREHOUSE_ID:
                 raise ValueError("Сначала нажмите «Проверка» и найдите целевой склад")
