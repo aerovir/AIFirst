@@ -1,0 +1,13 @@
+.env
+stocks.csv
+state.json
+state.tmp
+settings.json
+settings.tmp
+data/
+*.log
+file-sync-events.jsonl
+__pycache__/
+*.py[cod]
+*.zip
+sessions/
